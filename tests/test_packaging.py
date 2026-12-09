@@ -28,7 +28,7 @@ ATTRIBUTES = ROOT / ".gitattributes"
 
 #: `$NAME` / `${NAME}` 的写法，用于判断变量名后面紧跟了什么。
 _VARIABLE = re.compile(r"(?<![\\$])\$\{?([A-Za-z_]\w*)\}?")
-#: matrix 里的一行：`- { runner: macos-14, tag: macos-arm64 }`
+#: matrix 里的一行：`- { runner: macos-15, tag: macos-arm64 }`
 _MATRIX_ENTRY = re.compile(r"runner:\s*([\w.\-]+)\s*,\s*tag:\s*([\w.\-]+)")
 
 
@@ -155,10 +155,14 @@ def test_ci_matrix_covers_the_five_supported_targets() -> None:
     `macos-13` 已被 GitHub 下线，但**标签还在、语法也合法**：它不报错，只是永远
     等不到机器，症状是整个 run 停在 `queued`（不是失败！），`publish` 因此永不
     触发，日志里一个字都没有。发版时在这上面空等了 40 分钟，值得一条断言。
+
+    `macos-14` 于 2026-11-02 下线，症状相反：job 1 秒内 `cancelled`、`runner_name`
+    为空、零 step，注解只有 "The configuration 'macos-14-arm64-us-default' is not
+    supported"。arm64 改用同为 Apple Silicon 的 `macos-15`。
     """
     found = dict((tag, runner) for runner, tag in _MATRIX_ENTRY.findall(_build_job()))
     assert found == {
-        "macos-arm64": "macos-14",
+        "macos-arm64": "macos-15",
         "macos-x64": "macos-15-intel",
         "windows-x64": "windows-latest",
         "linux-x64": "ubuntu-22.04",

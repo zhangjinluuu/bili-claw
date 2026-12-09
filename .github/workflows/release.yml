@@ -28,7 +28,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: macos-14,         tag: macos-arm64 }
+          # GitHub 于 2026-11-02 下线了 macos-14（2026-10-01 公告）。症状与
+          # macos-13 不同：job 在 1 秒内 cancelled、runner 为空、零 step，注解是
+          # "The configuration 'macos-14-arm64-us-default' is not supported"。
+          # macos-15 同为 arm64，改用它。
+          - { runner: macos-15,         tag: macos-arm64 }
           # macOS x64 用 macos-15-intel。**不要写回 macos-13**：那个镜像 GitHub
           # 已经下线，标签还在但永远等不到机器，症状是整个 run 一直停在 queued
           # （不是失败！），于是 publish 永远不触发，而日志里什么线索都没有。
