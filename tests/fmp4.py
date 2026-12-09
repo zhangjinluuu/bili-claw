@@ -70,9 +70,20 @@ def _tkhd(*, track_id: int, width: int, height: int) -> bytes:
     )
 
 
-def _elst(media_time: int) -> bytes:
-    """编辑列表。``media_time`` 非零时整条轨道的显示时间轴会平移——B站视频轨就是 1600。"""
-    return box(b"edts", full(b"elst", 0, 0, struct.pack(">IiiHH", 1, 0, media_time, 1, 0)))
+def _elst(media_time: int, empty_edit: int | None = None) -> bytes:
+    """编辑列表。
+
+    ``media_time`` 非零时整条轨道的显示时间轴会平移——B站视频轨就是 1600。
+    ``empty_edit`` 给出时，前面再加一条 ``media_time=-1`` 的空编辑（B站新分片的
+    46 ms 留白），用来复现「第一项不是正片」的两项形态。
+    """
+    entries = b""
+    count = 1
+    if empty_edit is not None:
+        entries += struct.pack(">iiHH", empty_edit, -1, 1, 0)
+        count += 1
+    entries += struct.pack(">iiHH", 0, media_time, 1, 0)
+    return box(b"edts", full(b"elst", 0, 0, struct.pack(">I", count) + entries))
 
 
 def _mdhd(timescale: int) -> bytes:
@@ -108,6 +119,7 @@ def build(
     durations: list[int] | None = None,
     ctos: list[int] | None = None,
     media_time: int = 0,
+    empty_edit: int | None = None,
     width: int = 640,
     height: int = 360,
     per_fragment: int | None = None,
@@ -143,7 +155,7 @@ def build(
     trak = box(
         b"trak",
         _tkhd(track_id=1, width=width, height=height)
-        + _elst(media_time)
+        + _elst(media_time, empty_edit)
         + box(b"mdia", _mdhd(timescale) + _hdlr(handler) + minf),
     )
     moov = box(

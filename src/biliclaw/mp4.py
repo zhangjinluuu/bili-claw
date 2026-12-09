@@ -17,7 +17,9 @@ HEVC / AV1 × 横竖屏 × 单双轨），``ffprobe -show_packets`` 的
 **四条容易踩空的规则**（都是实测踩出来的，改动时请勿"简化"）：
 
 1. 交织顺序按 ``dts - elst.media_time`` 全局归并，同一时刻**视频优先**。
-   用原始 ``dts`` 排序是错的——视频轨带 ``media_time=1600`` 的偏移。
+   用原始 ``dts`` 排序是错的——视频轨带 ``media_time=1600`` 的偏移。新分片的
+   ``elst`` 是两项（46 ms 空编辑 + ``media_time=2128`` 的正片编辑），偏移要取
+   正片那一项，不能拿第一项（空编辑的 ``media_time`` 是 -1）。
 2. ``ftyp`` 必须按编解码器**重新合成**。B站 AV1 分片比 AVC/HEVC 多带一个
    ``av01`` 品牌，所以"两条流的 ftyp 相同"这个前提根本不成立。
 3. 样本要按**文件里连续同轨**合块。逐样本一块也能播，但 ``stco`` 白占每个
@@ -122,6 +124,37 @@ def full_box_header(data, offset: int) -> tuple[int, int, int]:
 # --------------------------------------------------------------------------- #
 
 
+def _edit_entries(edts: bytes) -> list[tuple[int, int, int, int]]:
+    """读出 ``edts/elst`` 的全部编辑项 ``(segment_duration, media_time, rate_int, rate_fraction)``。
+
+    空编辑项的 ``media_time`` 是 -1。B站新分片用「一条 46 ms 空编辑 + 一条
+    ``media_time=2128`` 的正片编辑」把编码器预滚的 4 帧藏起来；老分片只有一条
+    ``media_time=1600`` 的正片编辑。两种形态都要认，不能默认"第一项就是正片"。
+    """
+    if not edts:
+        return []
+    found = find_box(edts, [b"edts", b"elst"])
+    if not found:
+        return []
+    offset, size = found
+    version = edts[offset + 8]
+    entry_size = 12 if version == 0 else 20
+    count = struct.unpack_from(">I", edts, offset + 12)[0]
+    if offset + 16 + entry_size * count > offset + size:
+        return []
+    entries: list[tuple[int, int, int, int]] = []
+    for index in range(count):
+        at = offset + 16 + entry_size * index
+        if version == 0:
+            duration, media_time = struct.unpack_from(">Ii", edts, at)
+            rate_int, rate_fraction = struct.unpack_from(">hh", edts, at + 8)
+        else:
+            duration, media_time = struct.unpack_from(">Qq", edts, at)
+            rate_int, rate_fraction = struct.unpack_from(">hh", edts, at + 16)
+        entries.append((duration, media_time, rate_int, rate_fraction))
+    return entries
+
+
 @dataclass(frozen=True, slots=True)
 class Sample:
     """一个样本（一帧视频 / 一个 AAC 包）。"""
@@ -168,21 +201,16 @@ class Source:
         return -(-self.media_duration * MOVIE_TIMESCALE // self.timescale)
 
     def elst_media_time(self) -> int:
-        """编辑列表的 ``media_time``，即显示时间轴相对解码时间轴的偏移。
+        """首条**正片**编辑项的 ``media_time``，即显示时间轴相对解码时间轴的偏移。
 
-        B站视频轨的 1600 就是它（0.1 s，用来对齐音画）。第 1 条规则要用这个值。
+        老分片只有一条 ``media_time=1600``（0.1 s）的编辑项；新分片的前一项是
+        ``media_time=-1`` 的空编辑（开头 46 ms 有意留白），要跳过它取后一项的
+        2128。把 -1 当成偏移会让视频的编码器预滚帧排到全片最前面。
         """
-        if not self.edts:
-            return 0
-        found = find_box(self.edts, [b"edts", b"elst"])
-        if not found:
-            return 0
-        offset = found[0]
-        version = self.edts[offset + 8]
-        if struct.unpack_from(">I", self.edts, offset + 12)[0] == 0:
-            return 0  # entry_count == 0
-        cursor = offset + 20 if version == 0 else offset + 24
-        return struct.unpack_from(">i" if version == 0 else ">q", self.edts, cursor)[0]
+        for _, media_time, *_ in _edit_entries(self.edts):
+            if media_time >= 0:
+                return media_time
+        return 0
 
     def close(self) -> None:
         try:
@@ -450,22 +478,56 @@ def patch_tkhd(tkhd: bytes, *, track_id: int, duration: int) -> bytes:
     return bytes(raw)
 
 
-def patch_elst(edts: bytes, duration: int) -> bytes:
-    """把编辑列表的 ``segment_duration`` 从 0 改成真实时长。
+def patch_elst(edts: bytes, *, media_duration: int, media_start: int, timescale: int) -> bytes:
+    """把编辑列表改写成**与产物时间轴一致**的形式。
 
-    分片源里这个字段是 0（含义是"一直到轨道结束"），但渐进式 MP4 的播放器要靠它
-    决定这条轨播多久；写 0 会让部分播放器当成空轨道。
+    分片源的 ``elst`` 描述的是源媒体时间轴（首样本 ``dts`` 可能不从 0 开始），而产物
+    的 ``stts`` 总是从 0 开始。所以要做三件事：
+
+    * 正片编辑项的 ``media_time`` 减去首样本的 ``dts``，继续指向正确的内容；
+    * 最后一条时长为 0 的正片编辑项填成真实剩余时长——0 会让 AVFoundation 把整条轨
+      当成空的（QuickTime 黑屏只出声正是这个后果）；
+    * 空编辑项（``media_time == -1``）**原样保留**。它代表开头的有意留白（B站新分片
+      是 46 ms，用来藏编码器预滚的 4 帧）；把它改成整片时长就会把正片完全盖住。
     """
     if not edts:
         return b""
     found = find_box(edts, [b"edts", b"elst"])
-    if not found:
+    if not found or not timescale:
         return edts
     offset = found[0]
     raw = bytearray(edts)
     version = raw[offset + 8]
-    if struct.unpack_from(">I", raw, offset + 12)[0]:
-        struct.pack_into(">I" if version == 0 else ">Q", raw, offset + 16, duration)
+    count = struct.unpack_from(">I", raw, offset + 12)[0]
+    if count == 0:
+        return bytes(raw)
+    entry_size = 12 if version == 0 else 20
+    duration_fmt = ">I" if version == 0 else ">Q"
+    time_fmt = ">i" if version == 0 else ">q"
+    time_at = 4 if version == 0 else 8
+    last_media_at: int | None = None
+    last_media_time = 0
+    for index in range(count):
+        at = offset + 16 + entry_size * index
+        media_time = struct.unpack_from(time_fmt, raw, at + time_at)[0]
+        if media_time < 0:
+            continue
+        rebased = max(0, media_time - media_start)
+        if rebased != media_time:
+            struct.pack_into(time_fmt, raw, at + time_at, rebased)
+        last_media_at = at
+        last_media_time = rebased
+    if last_media_at is None:
+        return bytes(raw)
+    if struct.unpack_from(duration_fmt, raw, last_media_at)[0] == 0:
+        remaining = media_duration - last_media_time
+        if remaining > 0:
+            struct.pack_into(
+                duration_fmt,
+                raw,
+                last_media_at,
+                -(-remaining * MOVIE_TIMESCALE // timescale),
+            )
     return bytes(raw)
 
 
@@ -532,7 +594,12 @@ def build_trak(
 ) -> bytes:
     minf = box(b"minf", source.media_header + source.dinf + build_stbl(source, offsets, counts, wide))
     mdia = box(b"mdia", patch_mdhd(source.mdhd, source.media_duration) + source.hdlr + minf)
-    edts = patch_elst(source.edts, duration)
+    edts = patch_elst(
+        source.edts,
+        media_duration=source.media_duration,
+        media_start=source.samples[0].dts,
+        timescale=source.timescale,
+    )
     tkhd = patch_tkhd(source.tkhd, track_id=track_id, duration=duration)
     return box(b"trak", tkhd + edts + mdia)
 

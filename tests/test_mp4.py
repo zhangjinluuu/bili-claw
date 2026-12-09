@@ -291,7 +291,8 @@ def test_merge_renumbers_the_audio_track(tmp_path: Path) -> None:
 def test_merge_sets_real_durations(tmp_path: Path) -> None:
     """分片源里 ``mvhd``/``tkhd``/``elst`` 的时长都是 0，必须填成真值。
 
-    ``elst`` 尤其关键：留 0 会让部分播放器把这条轨当成空的。
+    ``elst`` 尤其关键：留 0 会让部分播放器把这条轨当成空的。正片编辑项的时长是
+    **扣掉 media_time 之后**的剩余时长，不是整条轨的 media_duration。
     """
     video, audio = tmp_path / "v.m4s", tmp_path / "a.m4s"
     fmp4.build(timescale=16000, sizes=[10] * 4, durations=[16000] * 4, media_time=1600).write(video)
@@ -307,17 +308,49 @@ def test_merge_sets_real_durations(tmp_path: Path) -> None:
 
     tracks = _tracks(blob)
     assert len(tracks) == 2
-    for trak, (media_duration, movie_duration) in zip(tracks, [(64000, 4000), (88200, 2000)], strict=True):
+    for trak, (media_duration, edit_duration, media_time) in zip(
+        tracks, [(64000, 3900, 1600), (88200, 2000, 0)], strict=True
+    ):
         mdhd = _box(blob, [b"mdia", b"mdhd"], trak)
         assert struct.unpack_from(">I", mdhd, 24)[0] == media_duration
         elst = _box(blob, [b"edts", b"elst"], trak)
-        assert struct.unpack_from(">I", elst, 16)[0] == movie_duration
-        assert struct.unpack_from(">i", elst, 20)[0] in (1600, 0)  # media_time 原样保留
+        assert struct.unpack_from(">I", elst, 16)[0] == edit_duration
+        assert struct.unpack_from(">i", elst, 20)[0] == media_time
 
     info = mp4.probe(dest)
     assert info is not None
     assert info.duration == pytest.approx(4.0)
     assert info.streams[0].width == 640 and info.streams[0].height == 360
+
+
+def test_merge_keeps_the_empty_edit_and_fills_the_second_one(tmp_path: Path) -> None:
+    """B站新分片的 ``elst`` 是两项：46 ms 空编辑 + ``media_time=2128`` 的正片编辑。
+
+    空编辑的 ``media_time`` 是 -1，代表开头有意留白（藏起编码器预滚的 4 帧）。
+    只把第一项的 duration 改成整片时长，等于让空编辑盖住全片——QuickTime 黑屏
+    只有声音正是这么来的。所以：第一项原样保留，第二项填真实剩余时长。
+    """
+    video, audio = tmp_path / "v.m4s", tmp_path / "a.m4s"
+    fmp4.build(
+        timescale=16000, sizes=[10] * 4, durations=[16000] * 4, media_time=2128, empty_edit=46
+    ).write(video)
+    fmp4.build(
+        handler=b"soun", codec=b"mp4a", timescale=44100, sizes=[10] * 4, durations=[22050] * 4
+    ).write(audio)
+
+    source = mp4.parse(video)
+    try:
+        assert source.elst_media_time() == 2128  # 跳过空编辑，取正片项
+    finally:
+        source.close()
+
+    dest = mp4.merge(video=video, audio=audio, dest=tmp_path / "out.mp4")
+    blob = dest.read_bytes()
+    elst = _box(blob, [b"edts", b"elst"], _tracks(blob)[0])
+    assert struct.unpack_from(">I", elst, 12)[0] == 2  # entry_count
+    assert struct.unpack_from(">iiHH", elst, 16) == (46, -1, 1, 0)  # 空编辑原样保留
+    # 剩余时长 ceil((64000 - 2128) * 1000 / 16000) = 3867
+    assert struct.unpack_from(">iiHH", elst, 28) == (3867, 2128, 1, 0)
 
 
 def test_merge_rebuilds_ftyp_for_the_video_codec(tmp_path: Path) -> None:
